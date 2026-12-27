@@ -5,6 +5,8 @@ import sys
 from importlib.metadata import version
 
 from keyrings.efile import EncryptedFile, kef_logger, __version__
+from keyrings.efile.check_services import check_services
+from keyrings.efile.convert_all import convert_all
 
 
 def _list(ef: EncryptedFile, args: argparse.Namespace) -> int:
@@ -30,7 +32,8 @@ def _show(ef: EncryptedFile, args: argparse.Namespace) -> int:
 
 
 def _delete(ef: EncryptedFile, args: argparse.Namespace) -> int:
-    if ef.get_password(args.service, args.user) is None:
+    # don't decrypt, so entries which can't be decrypted may be deleted
+    if (args.service, args.user) not in ef.list_entries():
         print(f"No password stored for service {args.service} user {args.user}", file=sys.stderr)
         return 1
     ef.delete_password(args.service, args.user)
@@ -54,6 +57,12 @@ def main(argv=None) -> int:
         sp.add_argument('service', help="service name")
         sp.add_argument('user', help="user name")
         sp.set_defaults(func=func)
+    subparsers.add_parser('convert-all', help="convert old passwords of all users to current format (root only)"
+                          ).set_defaults(func=convert_all)
+    sp = subparsers.add_parser('check-services',
+                               help="report systemd services which use keyrings.efile (root only)")
+    sp.add_argument('-a', '--all', action='store_true', help="include services which don't use it")
+    sp.set_defaults(func=check_services)
 
     args = parser.parse_args(argv)
     logging.basicConfig()

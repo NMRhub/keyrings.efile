@@ -1,11 +1,23 @@
+"""Keyring backend which stores passwords, encrypted with a generated key, in a directory
+private to the current user. See storage.storage_dir for location.
+
+Files are generated automatically if they don't exist:
+    key         binary key
+    data.json   {"entries": {user: {service: encrypted password}},
+                 "converted": {user: [service]},
+                 "superseded": {user: [service]}}
+
+Passwords stored by versions before 5.0 are read, and copied to the new format, when requested.
+Those versions stored service names in lower case.
+"converted" lists entries copied from the old format, which are found regardless of case.
+"superseded" lists old format entries which have since been set or deleted and must no longer be used.
+"""
 import binascii
-import configparser
 import hashlib
+import json
 import os
-import random
 import secrets
-import string
-import sys
+import uuid
 from collections import defaultdict
 from typing import Optional, NamedTuple, Dict, List, Tuple
 
@@ -15,66 +27,93 @@ from jaraco.classes import properties
 from keyring import errors
 from keyring.backend import KeyringBackend
 
-from keyrings.efile import kef_logger
+from keyrings.efile import kef_logger, legacy, storage
 
-"""cache authentication in local file specified from config file.
-The password is entered manually from command line first time code is run. Subsequent
-runs will decrypt previously entered password.
-
-The expected configuration file entry is
-
-[Password Cache]
-local file = path to file name
-key file = path binary key file
-
-both files are generated automatically if they don't exist.
-"""
-assert sys.version_info >= (3, 6)
+_UUID_FILE = '/sys/class/dmi/id/product_uuid'
+# prefix of encrypted values
+_V3_PREFIX = 'v3:'
+# prefix of values encrypted with key combined with system UUID
+_V3_MACHINE_PREFIX = 'v3m:'
+_KEY_SIZE = 32
 
 
-class LockedConfig:
-    """Configparser wrapper which locks file"""
+class StoredData:
+    """Contents of data file"""
 
-    def __init__(self,filename):
-        self.filename = filename
-        self.lock = filelock.FileLock(f"{filename}.lock")
+    def __init__(self, entries: Dict[str, Dict[str, str]], converted: Dict[str, List[str]],
+                 superseded: Dict[str, List[str]]):
+        self.entries = entries
+        self.converted = converted
+        self.superseded = superseded
 
-    def __enter__(self):
-        cfg = configparser.ConfigParser()
-        self.lock.acquire()
-        if os.path.isfile(self.filename):
-            with open(self.filename) as f:
-                cfg.read_file(f)
-        return cfg
+    @classmethod
+    def from_json(cls, content: bytes) -> 'StoredData':
+        """raise ValueError if content is not valid"""
+        raw = json.loads(content)
+        if not isinstance(raw, dict):
+            raise ValueError("not a dictionary")
+        sections = [raw.get(name) for name in ('entries', 'converted', 'superseded')]
+        for section, value_type in zip(sections, (dict, list, list)):
+            if not isinstance(section, dict) or not all(isinstance(v, value_type) for v in section.values()):
+                raise ValueError("unexpected structure")
+        return cls(*sections)
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        self.lock.release()
+    def to_json(self) -> bytes:
+        return json.dumps({name: {user: v for user, v in getattr(self, name).items() if v}
+                           for name in ('entries', 'converted', 'superseded')}, indent=1).encode()
+
+    def find(self, service: str, user: str) -> Optional[str]:
+        """return service name entry is stored with, or None"""
+        services = self.entries.get(user, {})
+        if service in services:
+            return service
+        lower = service.lower()
+        if lower in services and lower in self.converted.get(user, []):
+            return lower
+        return None
+
+    def is_superseded(self, service: str, user: str) -> bool:
+        return service.lower() in self.superseded.get(user, [])
+
+    def add_converted(self, service: str, user: str, value: str) -> None:
+        """add entry copied from old format"""
+        self.entries.setdefault(user, {})[service] = value
+        converted = self.converted.setdefault(user, [])
+        if service not in converted:
+            converted.append(service)
+
+    def retire(self, service: str, user: str, old: legacy.LegacyStore) -> bool:
+        """remove entry and stop using corresponding old format entry
+        @return True if anything changed"""
+        name = self.find(service, user)
+        if name is not None:
+            del self.entries[user][name]
+        lower = service.lower()
+        converted = self.converted.get(user, [])
+        in_old = lower in converted or (lower, user) in old.entries
+        if lower in converted:
+            converted.remove(lower)
+        if in_old and not self.is_superseded(service, user):
+            self.superseded.setdefault(user, []).append(lower)
+            return True
+        return name is not None
 
 
-_CACHE_KEY = 'Password Cache'
-_FILE_OPT = 'local file'
-_KEY_OPT = 'key file'
-_DMI_FILE = '/sys/firmware/dmi/entries/1-0/raw'
-# prefix of values encrypted with key combined with DMI system information
-_V2_PREFIX = 'v2:'
-
-
-def _machine_id() -> Optional[bytes]:
-    """return DMI system information (type 1) if running as root and available"""
+def _system_uuid() -> Optional[bytes]:
+    """return system UUID if running as root and available"""
     if os.geteuid() != 0:
         return None
     try:
-        with open(_DMI_FILE, 'rb') as f:
-            return f.read()
-    except OSError:
-        kef_logger.warning(f"Unable to read {_DMI_FILE}")
+        with open(_UUID_FILE) as f:
+            value = uuid.UUID(f.read().strip())
+    except (OSError, ValueError) as e:
+        kef_logger.warning(f"Unable to read system UUID from {_UUID_FILE}, passwords won't be bound to "
+                           f"this system: {e}")
         return None
-
-
-def _random_in_range(low: int, high: int):
-    """return random number in specified range"""
-    # check version to use most appropriate random function
-    return secrets.randbelow(high - low) + low
+    if value.int in (0, 2 ** 128 - 1):  # not set by manufacturer
+        kef_logger.warning(f"{_UUID_FILE} is not set, passwords won't be bound to this system")
+        return None
+    return value.bytes
 
 
 class PasswordStatus(NamedTuple):
@@ -82,97 +121,56 @@ class PasswordStatus(NamedTuple):
     cipher : str
 
 
-class PasswordSalted:
-    _IV_STR = '29 e0 9b 8f 98 3a fa 16 ca ef 8f 24 e8 54 e3 6c'
-    __PADDED_LENGTH = 256
-    __DIGIT_SIZE = 3
-    _pool = None
+class PasswordCipher:
+    """Authenticated encryption (AES-GCM) of passwords, bound to service and user"""
+    _NONCE_SIZE = 12
+    _TAG_SIZE = 16
+    _LENGTH_SIZE = 4
+    _BLOCK = 256
 
-    def __init__(self, key_file: str, machine_id: Optional[bytes] = None):
-        """key_file binary key file
-        machine_id if given, combined with key file contents to bind encryption to hardware"""
-        with open(key_file, "br") as fhandle:
-            self.cipher_key = fhandle.read()
-        if machine_id is not None:
-            self.cipher_key = hashlib.sha256(self.cipher_key + machine_id).digest()
-        self.initialization_vector = bytes.fromhex(self._IV_STR)
+    def __init__(self, key: bytes, prefix: str):
+        """prefix identifies format of encrypted value"""
+        self._key = key
+        self.prefix = prefix
 
-    @staticmethod
-    def pool() -> tuple:
-        """lazy getter for pool to get random characters from"""
-        if not PasswordSalted._pool:
-            ltr = {x for x in string.ascii_letters}
-            dg = {x for x in string.digits}
-            punct = {x for x in string.punctuation}
-            PasswordSalted._pool = tuple(ltr.union(dg, punct))
-        return PasswordSalted._pool
+    def _cipher(self, nonce: bytes, service: str, user: str):
+        cipher = AES.new(self._key, AES.MODE_GCM, nonce=nonce, mac_len=self._TAG_SIZE)
+        cipher.update(json.dumps([self.prefix, service, user]).encode())
+        return cipher
 
-    def randletters(self, number: int) -> str:
-        """Get number of random letters from self.pool()"""
-        c = []
-        for _ in range(0, number):
-            c.append(random.choice(self.pool()))
-        return ''.join(c)
+    def encrypt(self, service: str, user: str, pword: str) -> str:
+        encoded = pword.encode()
+        plain = len(encoded).to_bytes(self._LENGTH_SIZE, 'big') + encoded
+        # pad to hide password length
+        plain += bytes(-len(plain) % self._BLOCK)
+        nonce = secrets.token_bytes(self._NONCE_SIZE)
+        cipher_text, tag = self._cipher(nonce, service, user).encrypt_and_digest(plain)
+        return self.prefix + (nonce + tag + cipher_text).hex()
 
-    def encrypt(self, pword: str) -> str:
-        """encrypt pword using key passed at construction
-        :type pword: str
-        """
-        cipher = AES.new(
-            self.cipher_key, AES.MODE_CFB, self.initialization_vector)
-        assert isinstance(cipher, object)
-        pw_length = len(pword)
-        padding = self.__PADDED_LENGTH - len(pword) - 2 * self.__DIGIT_SIZE
-        insert_location = _random_in_range(0, padding)
-        pre = self.randletters(insert_location)
-        postbytes = self.randletters(padding - insert_location)
-        padded_str = "{:0{len}d}{}{:0{len}d}{}{}".format(insert_location, pre, pw_length, pword, postbytes,
-                                                         len=self.__DIGIT_SIZE)
-        return cipher.encrypt(padded_str.encode())
+    def decrypt(self, service: str, user: str, value: str) -> str:
+        """raise ValueError if value was modified, or encrypted with other key, service or user"""
+        raw = binascii.unhexlify(value[len(self.prefix):])
+        tag_end = self._NONCE_SIZE + self._TAG_SIZE
+        nonce, tag, cipher_text = raw[:self._NONCE_SIZE], raw[self._NONCE_SIZE:tag_end], raw[tag_end:]
+        plain = self._cipher(nonce, service, user).decrypt_and_verify(cipher_text, tag)
+        length = int.from_bytes(plain[:self._LENGTH_SIZE], 'big')
+        return plain[self._LENGTH_SIZE:self._LENGTH_SIZE + length].decode()
 
-    def decrypt(self, cipher_text: bytes) -> str:
-        """encrypt pword using key passed at construction
-        """
-        cipher = AES.new(
-            self.cipher_key, AES.MODE_CFB, self.initialization_vector)
-        bstr = cipher.decrypt(cipher_text)
-        decoded = bstr.decode()
-        istr = decoded[0:self.__DIGIT_SIZE]
-        offset = int(istr) + self.__DIGIT_SIZE
-        active = decoded[offset:]
-        length_str = active[0:self.__DIGIT_SIZE]
-        pword_length = int(length_str)
-        pword = active[self.__DIGIT_SIZE:self.__DIGIT_SIZE + pword_length]
-        return pword
-
-
-
-    def get_password(self, service: str, username: str) -> Optional[str]:
-        pass
-
-    def set_password(self, service: str, username: str, password: str) -> None:
-        pass
 
 class EncryptedFile(KeyringBackend) :
 
     def __init__(self):
         self.__name__ = 'keyrings.efile'
         super().__init__()
-        uid = str(os.getuid())
-        basedir = '/var/tmp/.efilepassword'
-        os.makedirs(basedir,mode=0o777,exist_ok=True)
-        self.data_file = os.path.join(basedir,f"data{uid}")
-        key_file = os.path.join(basedir,f"key{uid}")
-        lock = filelock.FileLock(f"{key_file}.lock")
-        with lock:
-            if not os.path.exists(key_file):
-                self._gen_key(key_file)
-        self.legacy_pw_obj = PasswordSalted(key_file)
-        machine_id = _machine_id()
-        self.machine_pw_obj = PasswordSalted(key_file, machine_id) if machine_id is not None else None
+        # keyring constructs every installed backend, so files aren't accessed until needed
+        self.directory = storage.storage_dir()
+        self.data_file = os.path.join(self.directory, 'data.json')
+        self.key_file = os.path.join(self.directory, 'key')
+        self._lock = filelock.FileLock(os.path.join(self.directory, 'lock'), mode=0o600)
+        self._pw_obj : Optional[PasswordCipher] = None
+        self._machine_pw_obj : Optional[PasswordCipher] = None
         # status is an in memory cache to avoid going back to disk if password already known
         self.status : Dict[str,Dict[str, PasswordStatus]]= defaultdict(dict)  # [str][str] = PasswordStatus
-
 
     @property
     def name(self) -> str:
@@ -182,111 +180,159 @@ class EncryptedFile(KeyringBackend) :
     def priority(cls) -> int:
         return 20
 
+    def _locked(self):
+        """Return context manager holding lock, with directory verified and keys loaded"""
+        storage.ensure_private_dir(self.directory)
+        lock = self._lock.acquire()
+        try:
+            if self._pw_obj is None:
+                self._load_keys()
+        except BaseException:
+            self._lock.release()
+            raise
+        return lock
 
+    def _load_keys(self) -> None:
+        """load keys, generating if necessary; caller must hold lock"""
+        try:
+            key = storage.read_owned(self.key_file)
+        except FileNotFoundError:
+            key = secrets.token_bytes(_KEY_SIZE)
+            storage.atomic_write(self.key_file, key, mode=0o400)
+        if len(key) != _KEY_SIZE:
+            raise errors.KeyringError(f"{self.key_file} is not a valid key")
+        system_uuid = _system_uuid()
+        if system_uuid is not None:
+            self._machine_pw_obj = PasswordCipher(hashlib.sha256(key + system_uuid).digest(), _V3_MACHINE_PREFIX)
+        self._pw_obj = PasswordCipher(key, _V3_PREFIX)
 
-    @staticmethod
-    def _gen_key(key_file: str):
-        dirname = os.path.dirname(key_file)
-        os.makedirs(dirname,0o700,exist_ok=True)
-        with open('/dev/random', 'rb') as rin:
-            with open(key_file, 'xb') as rout:
-                for i in range(0, 32):
-                    abyte = rin.read(1)
-                    rout.write(abyte)
-        os.chmod(key_file, mode=0o400)
+    def _read(self) -> StoredData:
+        """read data file; caller must hold lock"""
+        try:
+            return StoredData.from_json(storage.read_owned(self.data_file))
+        except FileNotFoundError:
+            return StoredData({}, {}, {})
+        except ValueError as e:
+            raise errors.KeyringError(f"{self.data_file} is corrupt") from e
+
+    def _write(self, data: StoredData) -> None:
+        """write data file; caller must hold lock"""
+        storage.atomic_write(self.data_file, data.to_json())
+        kef_logger.debug(f"Wrote {self.data_file}")
+
+    def _encode(self, service: str, user: str, pw: str) -> str:
+        """encrypt password, using machine bound format if available"""
+        return (self._machine_pw_obj or self._pw_obj).encrypt(service, user, pw)
+
+    def _decode(self, service: str, user: str, value: str) -> str:
+        """decrypt stored value"""
+        if value.startswith(_V3_MACHINE_PREFIX):
+            if self._machine_pw_obj is None:
+                raise errors.KeyringError(f"{service} {user} requires root access to {_UUID_FILE} to decrypt")
+            pw_obj = self._machine_pw_obj
+        elif value.startswith(_V3_PREFIX):
+            pw_obj = self._pw_obj
+        else:
+            raise errors.KeyringError(f"Unknown format for {service} {user} in {self.data_file}")
+        try:
+            return pw_obj.decrypt(service, user, value)
+        except ValueError as e:
+            raise errors.KeyringError(f"Unable to decrypt {service} {user} in {self.data_file}: "
+                                      f"modified or encrypted with different key") from e
 
     def get_password(self, service: str, user: str) -> Optional[str]:
-        """Return password for user if already set for context; otherwise prompt for and store password
+        """Return stored password
         @param user: account name password corresponds to
-        @param service: application using password 
-        @param test_password: set specified password (implemented for testing)
-        @return existing password or value from keyboard
+        @param service: application using password
+        @return existing password or None
         """
         try:
             return self.status[user][service].password
         except KeyError:
             kef_logger.debug(f"{service} {user} not in memory cache, looking up from file, reading {self.data_file}")
-        with LockedConfig(self.data_file) as password_config:
-            cc = password_config
-            if not cc.has_section(user):
-                cc.add_section(user)
-            user_config = cc[user]
-            hex_cipher = user_config.get(service)
-            if hex_cipher is None:
+        with self._locked():
+            data = self._read()
+            name = data.find(service, user)
+            if name is not None:
+                value = data.entries[user][name]
+                decrypted = self._decode(name, user, value)
+                if self._machine_pw_obj is not None and not value.startswith(_V3_MACHINE_PREFIX):
+                    kef_logger.debug(f"Rewriting {name} {user} in machine bound format")
+                    value = self._encode(name, user, decrypted)
+                    data.entries[user][name] = value
+                    self._write(data)
+            elif data.is_superseded(service, user):
                 return None
-            if hex_cipher.startswith(_V2_PREFIX):
-                if self.machine_pw_obj is None:
-                    raise errors.KeyringError(f"{service} {user} requires root access to {_DMI_FILE} to decrypt")
-                decrypted = self.machine_pw_obj.decrypt(binascii.unhexlify(hex_cipher[len(_V2_PREFIX):]))
-                self.status[user][service] = PasswordStatus(decrypted, hex_cipher)
-                return decrypted
-            try:
-                cipher_bytes = binascii.unhexlify(hex_cipher)
-            except binascii.Error:
-                kef_logger.error(f"Invalid stored cipher for {service} {user} in {self.data_file}: "
-                                 f"length={len(hex_cipher)} value={hex_cipher[:8]!r}...")
-                raise
-            decrypted = self.legacy_pw_obj.decrypt(cipher_bytes)
-            if self.machine_pw_obj is not None:
-                kef_logger.debug(f"Rewriting {service} {user} in machine bound format")
-                c_str = self._encode(decrypted)
-                user_config[service] = c_str
-                self._write(cc)
             else:
-                c_str = hex_cipher
-            self.status[user][service] = PasswordStatus(decrypted, c_str)
+                decrypted = legacy.LegacyStore().get(service, user)
+                if decrypted is None:
+                    return None
+                kef_logger.debug(f"Converting {service} {user} from old format")
+                value = self._encode(service.lower(), user, decrypted)
+                data.add_converted(service.lower(), user, value)
+                self._write(data)
+            self.status[user][service] = PasswordStatus(decrypted, value)
             return decrypted
 
-    def _encode(self, pw: str) -> str:
-        """encrypt password and hex encode, using machine bound format if available"""
-        if self.machine_pw_obj is not None:
-            return _V2_PREFIX + binascii.hexlify(self.machine_pw_obj.encrypt(pw)).decode()
-        return binascii.hexlify(self.legacy_pw_obj.encrypt(pw)).decode()
+    def convert_entries(self) -> List[Tuple[str, str, str]]:
+        """Convert all of current user's old format entries. Old files are not changed.
+        @return (service, user, result) where result is 'converted', 'already converted',
+        'superseded', or 'failed: ' and reason"""
+        results = []
+        with self._locked():
+            data = self._read()
+            old = legacy.LegacyStore()
+            for service, user in sorted(old.entries):
+                if data.is_superseded(service, user):
+                    result = 'superseded'
+                elif data.find(service, user) is not None:
+                    result = 'already converted'
+                else:
+                    try:
+                        value = self._encode(service, user, old.get(service, user))
+                        data.add_converted(service, user, value)
+                        result = 'converted'
+                    except errors.KeyringError as e:
+                        result = f'failed: {e}'
+                results.append((service, user, result))
+            if any(result == 'converted' for _, _, result in results):
+                self._write(data)
+        return results
 
-    def _write(self, lockedconfig: configparser.ConfigParser) -> None:
-        """write config to data file; caller must hold lock"""
-        # write to a temp file and rename so readers never see a truncated file
-        tmp_file = f"{self.data_file}.tmp{os.getpid()}"
-        fd = os.open(tmp_file, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, mode=0o600)
-        try:
-            with os.fdopen(fd, 'w') as configfile:
-                lockedconfig.write(configfile)
-                configfile.flush()
-                os.fsync(configfile.fileno())
-            os.replace(tmp_file, self.data_file)
-        except BaseException:
-            if os.path.exists(tmp_file):
-                os.unlink(tmp_file)
-            raise
-        kef_logger.debug(f"Wrote {self.data_file}")
+    def _forget(self, service: str, user: str) -> None:
+        """remove from memory cache, including names which differ only by case"""
+        for name in [n for n in self.status[user] if n.lower() == service.lower()]:
+            del self.status[user][name]
 
     def set_password(self, service: str, user: str, pw: str) -> None:
-        c_str = self._encode(pw)
-        with LockedConfig(self.data_file) as lockedconfig:
-            if not lockedconfig.has_section(user):
-                lockedconfig.add_section(user)
-            user_config = lockedconfig[user]
-            user_config[service] = c_str
-            self.status[user][service] = PasswordStatus(pw, c_str)
-            self._write(lockedconfig)
+        with self._locked():
+            data = self._read()
+            value = self._encode(service, user, pw)
+            data.retire(service, user, legacy.LegacyStore())
+            data.entries.setdefault(user, {})[service] = value
+            self._write(data)
+            self._forget(service, user)
+            self.status[user][service] = PasswordStatus(pw, value)
 
     def list_entries(self) -> List[Tuple[str, str]]:
-        """Return sorted (service, user) pairs stored in the data file"""
-        with LockedConfig(self.data_file) as password_config:
-            return sorted((service, user)
-                          for user in password_config.sections()
-                          for service in password_config.options(user))
+        """Return sorted (service, user) pairs stored, including old format entries not yet rewritten"""
+        with self._locked():
+            data = self._read()
+            current = {(service, user) for user, services in data.entries.items() for service in services}
+            old = {(service, user) for service, user in legacy.LegacyStore().entries
+                   if not data.is_superseded(service, user)}
+            return sorted(current | old)
 
     def delete_password(self, service: str, user: str) -> None:
+        # doesn't decrypt, so entries which can't be decrypted may be deleted
         try:
-            if self.get_password(service,user) is not None:
-                with LockedConfig(self.data_file) as lockedconfig:
-                    lockedconfig.remove_option(user,service)
-                    self._write(lockedconfig)
-                self.status[user].pop(service, None)
-            else:
-                kef_logger.debug(f"No password for {service} {user}")
+            with self._locked():
+                data = self._read()
+                if data.retire(service, user, legacy.LegacyStore()):
+                    self._write(data)
+                else:
+                    kef_logger.debug(f"No password for {service} {user}")
+                self._forget(service, user)
         except Exception as e:
             kef_logger.exception(f"delete {service} {user}")
             raise errors.PasswordDeleteError(str(e))
-
