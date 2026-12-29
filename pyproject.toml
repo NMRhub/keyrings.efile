@@ -25,7 +25,15 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-cli = ["keyrings.efile.cli"]
+cli = ["keyrings.efile.cli>=5.0"]
+
+[tool.uv]
+# rebuild when source changes, instead of using cached package
+cache-keys = [{ file = "pyproject.toml" }, { file = "src/**/*.py" }]
+
+# when installing from source, use matching source instead of PyPI
+[tool.uv.sources]
+"keyrings.efile.cli" = { path = "cli", editable = true }
 
 [project.urls]
 Homepage = "https://github.com/NMRhub/keyrings.efile.git"

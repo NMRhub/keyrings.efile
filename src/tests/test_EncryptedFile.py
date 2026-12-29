@@ -54,7 +54,8 @@ class TestEncryptedFile(StorageTestCase):
 
     def test_names(self):
         names = ['https://a', 'https://b', 'Prod', 'prod', 'x = y', 's]\n[root]\nz', 'DEFAULT', '', '%(a)s', '\u00e9']
-        expected = {(s, u): f"pw {i} {j}" for i, s in enumerate(names) for j, u in enumerate(names)}
+        # keyring has deprecated empty user names
+        expected = {(s, u): f"pw {i} {j}" for i, s in enumerate(names) for j, u in enumerate(names) if u}
         for (service, user), pw in expected.items():
             self.ef.set_password(service, user, pw)
         fresh = EncryptedFile()

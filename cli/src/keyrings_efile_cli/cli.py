@@ -5,8 +5,8 @@ import sys
 from importlib.metadata import version
 
 from keyrings.efile import EncryptedFile, kef_logger, __version__
-from keyrings.efile.check_services import check_services
-from keyrings.efile.convert_all import convert_all
+from keyrings_efile_cli.check_services import check_services
+from keyrings_efile_cli.convert_all import convert_all
 
 
 def _list(ef: EncryptedFile, args: argparse.Namespace) -> int:
