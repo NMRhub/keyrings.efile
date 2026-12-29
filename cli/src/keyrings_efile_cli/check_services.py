@@ -39,7 +39,9 @@ _PROPERTIES = _EXEC_PROPERTIES + ['Id', 'LoadState', 'ActiveState', 'User', 'Wor
                                   'RootDirectory', 'RootImage']
 _MAX_SIZE = 4 * 1024 * 1024
 _MAX_MODULES = 5000
-_MAX_DEPTH = 5
+_MAX_DEPTH = 8
+# shell commands whose arguments aren't run
+_NOT_RUN = {'[', '[[', 'test', 'echo', 'printf'}
 
 Finding = Tuple[int, str]
 
@@ -52,6 +54,8 @@ class Context:
     pythonpath : List[str] = field(default_factory=list)
     home : Optional[str] = None
     depth : int = 0
+    # scripts already checked, shared by contexts derived from this one
+    seen : Set[str] = field(default_factory=set)
 
     def absolute(self, name: str) -> str:
         return os.path.normpath(os.path.join(self.workdir, name))
@@ -371,6 +375,8 @@ def _check_shell_text(text: str, script: str, ctx: Context) -> List[Finding]:
             else:
                 ctx = replace(ctx, path=[os.path.dirname(ctx.absolute(tokens[1])), *ctx.path])
             tokens = tokens[2:]
+        if _NOT_RUN.intersection(tokens[:2]):
+            continue
         if any('$' in token and (_PYTHON.fullmatch(os.path.basename(token)) or token.endswith('.py'))
                for token in tokens):
             findings.append((UNKNOWN, f"{script} runs Python using variable"))
@@ -398,6 +404,9 @@ def check_command(argv: List[str], ctx: Context) -> List[Finding]:
                 args.insert(0, arg[2:])
             elif arg in ('-u', '-C') and args:
                 args.pop(0)
+        if args and '/' not in args[0] and not _PYTHON.fullmatch(args[0]) and args[0] != 'uv' \
+                and ctx.which(args[0]) is None:
+            return []  # other interpreter, such as ruby, which is not installed
         return check_command(args, deeper)
     if name in _SHELLS:
         while args and args[0].startswith('-'):
@@ -416,6 +425,10 @@ def check_command(argv: List[str], ctx: Context) -> List[Finding]:
         return [(UNKNOWN, f"unable to read {program}")]
     if not content.startswith(b'#!'):
         return _find_command(args, deeper)  # could be sudo, nice, etc.
+    # interpreters such as perl are followed by the script, which must not be checked again
+    if program in ctx.seen:
+        return []
+    ctx.seen.add(program)
     interpreter = content[2:].split(b'\n', 1)[0].decode(errors='replace').split()
     if not interpreter:
         return []

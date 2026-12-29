@@ -129,6 +129,17 @@ class TestCheckServices(TestCase):
             self.assertEqual(self.level('/bin/sh', '-c', text), cs.USES, text)
         self.assertEqual(self.level('/bin/sh', '-c', '$VENV/bin/python main.py'), cs.UNKNOWN)
 
+    def test_other_interpreters(self):
+        # /bin/cat represents perl, etc.
+        self.assertEqual(self.level(self.write('a.pl', '#!/bin/cat\n')), cs.NO)
+        self.assertEqual(self.level(self.write('b.pl', '#!/usr/bin/env cat\n')), cs.NO)
+        self.assertEqual(self.level(self.write('c.rb', '#!/usr/bin/env no-such-ruby\n')), cs.NO)
+
+    def test_shell_calls_itself(self):
+        script = self.tmp / 'self.sh'
+        self.write('self.sh', f'#!/bin/sh\nif [ -x /bin/sh ]; then\n  {script} again\nfi\necho /usr/bin/python x\n')
+        self.assertEqual(self.level(str(script)), cs.NO)
+
     def test_uv(self):
         text = '#!/usr/bin/env -S uv run --script\n# /// script\n# dependencies = ["{}"]\n# ///\n'
         uses = self.write('uses.py', text.format('keyrings.efile'))
